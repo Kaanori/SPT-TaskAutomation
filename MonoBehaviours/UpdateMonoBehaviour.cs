@@ -1,63 +1,70 @@
-﻿using Comfort.Common;
+﻿using BepInEx.Unity.IL2CPP.Utils.Collections;
+using Comfort.Common;
+using Diz.LanguageExtensions;
 using EFT;
 using EFT.InventoryLogic;
 using EFT.Quests;
 using EFT.Trading;
 using EFT.UI;
-using HarmonyLib;
-using SPT.Common.Utils;
-using SPT.SinglePlayer.Utils.InRaid;
+using Il2CppInterop.Runtime.Attributes;
+using Il2CppInterop.Runtime.InteropTypes;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
+using SPTushonka.Reflection.Il2Cpp;
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
-using System.Threading;
 using TaskAutomation.Helpers;
 using TMPro;
 using UnityEngine;
 using static EFT.Profile;
+using Task = Il2CppSystem.Threading.Tasks.Task;
+using TransactionTask = Il2CppSystem.Threading.Tasks.Task<Comfort.Common.IResult>;
 
 #nullable enable
 
 namespace TaskAutomation.MonoBehaviours
 {
-    internal class UpdateMonoBehaviour : MonoBehaviour
+    public class UpdateMonoBehaviour : MonoBehaviour
     {
         private const string GPCOINTEMPLATEID = "5d235b4d86f7742e017bc88a";
-        private readonly List<MongoID> declinedHandoverItemConditions = new List<MongoID>();
-        private QuestController? abstractQuestController;
-        private CancellationToken? cancellationToken;
-        private CancellationTokenSource? cancellationTokenSource;
+        private readonly List<string> declinedHandoverItemConditions = new List<string>();
+        private QuestController? questController;
+        private bool cancellationRequested = false;
         private bool didInvestigate = false;
-        private MongoID lastConditionHandoverItemId = MongoID.Generate();
+        private bool windowHandoverPending = false;
+        private string? lastConditionHandoverItemId = null;
         private DateTime? lastRun = null;
-        private FieldInfo? openFieldInfo;
         private Coroutine? runningCoroutine;
         private ITradingSession? tradingSession;
         private DialogWindowContext? windowContext;
 
-        public void SetAbstractQuestController(QuestController abstractQuestController)
+        public UpdateMonoBehaviour(IntPtr pointer)
+            : base(pointer)
         {
-            this.abstractQuestController = abstractQuestController;
+        }
+
+        [HideFromIl2Cpp]
+        internal void SetQuestController(QuestController questController)
+        {
+            this.questController = questController;
             if (Globals.Debug)
-                LogHelper.LogInfo($"SetAbstractQuestController");
+                LogHelper.LogInfo($"SetQuestController");
             this.startCoroutine();
         }
 
-        public void SetSession(ITradingSession tradingSession)
+        [HideFromIl2Cpp]
+        internal void SetSession(ITradingSession tradingSession)
         {
-            this.openFieldInfo = typeof(HandoverQuestItemsWindow).GetFields(BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.NonPublic).FirstOrDefault(fi => fi.Name == "Open");
-            LogHelper.LogInfo($"{this.openFieldInfo}");
-
             this.tradingSession = tradingSession;
-            if (Globals.Debug)
-                LogHelper.LogInfo($"SetSession");
         }
 
-        public void UnsetAbstractQuestController()
+        [HideFromIl2Cpp]
+        internal void UnsetQuestController()
         {
-            this.abstractQuestController = null;
+            if (Globals.Debug)
+                LogHelper.LogInfo($"UnsetQuestController");
+            this.questController = null;
             this.stopCoroutine();
         }
 
@@ -70,17 +77,15 @@ namespace TaskAutomation.MonoBehaviours
                 if (shouldInvestigate)
                     this.investigate();
             }
-            if (this.abstractQuestController == null)
+            if (this.questController == null)
                 return;
-            if (hasRaidLoaded())
+            if (HasRaidLoaded())
             {
-                this.cancellationTokenSource?.Cancel();
-                this.UnsetAbstractQuestController();
+                this.cancellationRequested = true;
+                this.UnsetQuestController();
                 return;
             }
             if (Globals.ResetDeclinedHandoverItemConditionsKeys.IsPressed() == false)
-                return;
-            if (hasRaidLoaded())
                 return;
             if (this.lastRun == null)
                 return;
@@ -88,127 +93,190 @@ namespace TaskAutomation.MonoBehaviours
                 this.investigate();
 
             this.lastRun = null;
-            this.cancellationTokenSource?.Cancel();
             this.stopCoroutine();
 
-            this.lastConditionHandoverItemId = MongoID.Generate();
+            this.windowContext = null;
+            this.windowHandoverPending = false;
+            this.lastConditionHandoverItemId = null;
             this.declinedHandoverItemConditions.Clear();
             LogHelper.LogInfoWithNotification($"Declined HandoverItem reset.");
             this.startCoroutine();
         }
 
-        private static bool hasRaidLoaded()
+        [HideFromIl2Cpp]
+        internal static bool HasRaidLoaded()
         {
-            return RaidTimeUtil.HasRaidLoaded()
-                && Singleton<AbstractGame>.Instance?.GameType != EGameType.Hideout;
+            if (Singleton<GameWorld>.Instantiated == false)
+                return false;
+            GameWorld gameWorld = Singleton<GameWorld>.Instance;
+            return gameWorld != null && gameWorld.TryCast<HideoutGameWorld>() == null;
         }
 
         /// <summary>
-        /// Story chapters (for example from VisitAPI) are container quests: every finish condition
-        /// is "complete quest X". Normal trader quests always have at least one real objective.
-        /// The chapter and all quests it requires are part of the story line.
+        /// SPT 5.0 has internal helper quests without a name. They only track game state (story and dialogue
+        /// triggers), the game never shows them and drives them itself, so they are never touched.
         /// </summary>
-        private static HashSet<string> getStoryQuestIds(IEnumerable<Quest> quests)
+        [HideFromIl2Cpp]
+        private static bool isHelperQuest(Quest quest)
+        {
+            string name = quest.Template.Name;
+            return string.IsNullOrEmpty(name)
+                || name == quest.Id
+                || name.EndsWith(" name", StringComparison.OrdinalIgnoreCase);
+        }
+
+        [HideFromIl2Cpp]
+        private static List<Condition> getTemplateConditions(Quest quest, EQuestStatus status)
+        {
+            var conditions = quest.Template?.Conditions;
+            if (conditions == null || conditions.ContainsKey(status) == false)
+                return new List<Condition>();
+            return conditions[status].Cast<Il2CppSystem.Collections.Generic.IEnumerable<Condition>>().ToManagedList();
+        }
+
+        /// <summary>
+        /// Story quests are the main story quests of the game and story chapters (for example from VisitAPI).
+        /// Chapters are container quests: every finish condition is "complete quest X". Normal trader quests
+        /// always have at least one real objective. The chapter and all quests it requires are part of the
+        /// story line.
+        /// </summary>
+        [HideFromIl2Cpp]
+        private static HashSet<string> getStoryQuestIds(List<Quest> quests)
         {
             HashSet<string> storyQuestIds = [];
             foreach (Quest quest in quests)
             {
-                if (quest.Template?.Conditions == null
-                    || quest.Template.Conditions.ContainsKey(EQuestStatus.AvailableForFinish) == false)
+                if (isHelperQuest(quest))
                     continue;
-                var finishConditions = quest.Template.Conditions[EQuestStatus.AvailableForFinish].List;
-                if (finishConditions.Any() == false
-                    || finishConditions.All(condition => condition is ConditionQuest) == false)
+                if (quest.Template.IsMainQuest)
+                    storyQuestIds.Add(quest.Id);
+                List<Condition> finishConditions = getTemplateConditions(quest, EQuestStatus.AvailableForFinish);
+                if (finishConditions.Count == 0
+                    || finishConditions.All(condition => condition.TryCast<ConditionQuest>() != null) == false)
                     continue;
                 storyQuestIds.Add(quest.Id);
-                foreach (ConditionQuest conditionQuest in finishConditions.OfType<ConditionQuest>())
+                foreach (Condition condition in finishConditions)
                 {
-                    if (string.IsNullOrEmpty(conditionQuest.target) == false)
-                        storyQuestIds.Add(conditionQuest.target);
+                    string? target = condition.TryCast<ConditionQuest>()?.target;
+                    if (string.IsNullOrEmpty(target) == false)
+                        storyQuestIds.Add(target!);
                 }
             }
             return storyQuestIds;
         }
 
+        [HideFromIl2Cpp]
         private static bool isQuestThatFailsByQuest(Quest quest, string target)
         {
-            if (quest.Template.Conditions.ContainsKey(EQuestStatus.Fail) == false)
-                return false;
-            var failconditions = quest.Template.Conditions[EQuestStatus.Fail].List;
-            bool canFail = failconditions.Any();
-            if (canFail == false)
-                return false;
-            foreach (Condition? condition in failconditions)
+            foreach (Condition condition in getTemplateConditions(quest, EQuestStatus.Fail))
             {
-                if (condition is ConditionQuest conditionQuest
-                    && conditionQuest.target == target)
+                if (condition.TryCast<ConditionQuest>()?.target == target)
                     return true;
             }
             return false;
         }
 
-        private void completeCondition(QuestController abstractQuestController, Quest quest, Condition condition)
+        [HideFromIl2Cpp]
+        private List<Quest> getQuests()
         {
-            MongoID id = condition.id;
+            if (this.questController == null)
+                return new List<Quest>();
+            return this.questController.Quests.Cast<Il2CppSystem.Collections.Generic.IEnumerable<Quest>>().ToManagedList();
+        }
+
+        [HideFromIl2Cpp]
+        private void completeCondition(QuestController questController, Quest quest, Condition condition)
+        {
             if (quest.IsConditionDone(condition))
                 return;
-            quest.ProgressCheckers[condition].SetCurrentValueGetter(_ => condition.value);
-            object conditionController = abstractQuestController.ConditionsConnectorsManager;
-            if (conditionController == null)
+            double value = condition.value;
+            if (quest.ProgressCheckers.TryGetValue(condition, out ConditionProgressChecker progressChecker) == false)
                 return;
-            MethodInfo setConditionCurrentValueMethodInfo = AccessTools.Method(conditionController.GetType(), "SetConditionCurrentValue");
-            if (setConditionCurrentValueMethodInfo == null)
+            var connectorsManager = questController.ConditionsConnectorsManager;
+            if (connectorsManager == null)
                 return;
-            setConditionCurrentValueMethodInfo.Invoke(conditionController, new object[] { quest, EQuestStatus.AvailableForFinish, condition, condition.value, true });
+            progressChecker.SetCurrentValueGetter(
+                (Il2CppSystem.Func<ConditionProgressChecker, double>)(Func<ConditionProgressChecker, double>)(_ => value));
+            connectorsManager.SetConditionCurrentValue(questController.Profile, quest, condition, value, true);
             if (Globals.Debug)
                 LogHelper.LogInfoWithNotification($"Skipped: {condition.FormattedDescription} for {quest.Template.Name}.");
         }
 
+        /// <summary>
+        /// Waits for a backend transaction and reports the result.
+        /// </summary>
+        [HideFromIl2Cpp]
+        private IEnumerator waitFor(TransactionTask transaction, string successMessage)
+        {
+            while (transaction.IsCompleted == false)
+                yield return null;
+            try
+            {
+                if (transaction.IsFaulted || transaction.IsCanceled)
+                    LogHelper.LogErrorToConsole($"Failed ({successMessage}): {transaction.Exception?.ToString()}");
+                else if (transaction.Result.Failed)
+                    LogHelper.LogErrorToConsole($"Failed ({successMessage}): {transaction.Result.Error}");
+                else
+                    LogHelper.LogInfoWithNotification(successMessage);
+            }
+            catch (Exception exception)
+            {
+                LogHelper.LogExceptionToConsole(exception);
+            }
+        }
+
+        [HideFromIl2Cpp]
         private IEnumerator coroutine()
         {
-            this.cancellationTokenSource = new CancellationTokenSource();
-            this.cancellationToken = cancellationTokenSource.Token;
+            this.cancellationRequested = false;
             while (true)
             {
                 if (Globals.Debug)
                     LogHelper.LogInfo($"Started new run.");
                 yield return new WaitForSeconds(Globals.WaitForSeconds);
                 this.lastRun = DateTime.Now;
-                if (this.cancellationToken?.IsCancellationRequested == true)
+                if (this.cancellationRequested)
                     yield break;
-                if (this.abstractQuestController == null)
+                if (this.questController == null)
                     yield break;
-                if (Globals.Debug)
-                    LogHelper.LogInfo($"abstractQuestController not null.");
-                if (Globals.Debug)
-                    LogHelper.LogInfo($"Not in a raid.");
-                var allQuests = this.abstractQuestController.Quests.Where(this.isNotFinished);
-                if (Globals.Debug)
+                List<Quest> startedQuests = new List<Quest>();
+                List<Quest> allQuests = new List<Quest>();
+                try
                 {
-                    LogHelper.LogInfo($"Handle started quests {allQuests.Count()}/{this.abstractQuestController.Quests.Count}.");
-                    foreach (EQuestStatus questStatus in Enum.GetValues(typeof(EQuestStatus)))
+                    List<Quest> quests = this.getQuests();
+                    allQuests = quests.Where(this.isNotFinished).ToList();
+                    startedQuests = allQuests.Where(quest => this.isStarted(quest) && isHelperQuest(quest) == false).ToList();
+                    if (Globals.Debug)
                     {
-                        LogHelper.LogInfo($" - {questStatus.ToString()} {allQuests.Count(quest => quest.QuestStatus == questStatus)}");
-                        //foreach (var quest in allQuests.Where(quest => quest.QuestStatus == questStatus))
-                        //LogHelper.LogInfo($"  * {quest.Template.Name}");
+                        LogHelper.LogInfo($"Handle started quests {startedQuests.Count}/{quests.Count}.");
+                        foreach (EQuestStatus questStatus in Enum.GetValues(typeof(EQuestStatus)))
+                            LogHelper.LogInfo($" - {questStatus} {allQuests.Count(quest => quest.QuestStatus == questStatus)}");
                     }
                 }
-                IEnumerable<Quest> startedQuests = allQuests.Where(this.isStarted);
+                catch (Exception exception)
+                {
+                    LogHelper.LogExceptionToConsole(exception);
+                }
                 foreach (Quest startedQuest in startedQuests)
                 {
+                    if (this.cancellationRequested)
+                        yield break;
+                    TransactionTask? handover = null;
+                    string name = string.Empty;
                     try
                     {
-                        if (this.cancellationToken?.IsCancellationRequested == true)
-                            yield break;
+                        name = startedQuest.Template.Name;
                         if (this.shouldHandleQuest(startedQuest, allQuests))
-                            this.handleQuest(this.abstractQuestController, startedQuest);
+                            handover = this.handleQuest(this.questController, startedQuest);
                         else if (Globals.Debug)
-                            LogHelper.LogInfo($"blocked quest {startedQuest.Template.Name}.");
+                            LogHelper.LogInfo($"blocked quest {name}.");
                     }
                     catch (Exception exception)
                     {
                         LogHelper.LogExceptionToConsole(exception);
                     }
+                    if (handover != null)
+                        yield return this.StartCoroutine(this.waitFor(handover, $"HandoverItem(s): {name}").WrapToIl2Cpp());
                     yield return new WaitForSeconds(Globals.WaitForSeconds);
                 }
                 yield return new WaitForSeconds(Globals.WaitForSeconds);
@@ -217,25 +285,28 @@ namespace TaskAutomation.MonoBehaviours
                 {
                     if (Globals.Debug)
                         LogHelper.LogInfo($"Complete quests");
-                    List<string> questsReadyToFinish = this.getIdsReadyToComplete();
-                    foreach (string id in questsReadyToFinish)
+                    foreach (string id in this.getIdsReadyToComplete())
                     {
-                        if (this.cancellationToken?.IsCancellationRequested == true)
+                        if (this.cancellationRequested)
                             yield break;
+                        TransactionTask? finish = null;
+                        string name = string.Empty;
                         try
                         {
                             Quest? questToComplete = this.getQuestById(id);
                             if (questToComplete == null)
                                 continue;
+                            name = questToComplete.Template.Name;
                             if (Globals.Debug)
-                                LogHelper.LogInfo($"AvailableForFinish {questToComplete.Template.Name}");
-                            this.abstractQuestController.FinishQuest(questToComplete, true);
-                            LogHelper.LogInfoWithNotification($"Completed: {questToComplete.Template.Name}");
+                                LogHelper.LogInfo($"AvailableForFinish {name}");
+                            finish = this.questController.TryFinishQuestAsync(questToComplete);
                         }
                         catch (Exception exception)
                         {
                             LogHelper.LogExceptionToConsole(exception);
                         }
+                        if (finish != null)
+                            yield return this.StartCoroutine(this.waitFor(finish, $"Completed: {name}").WrapToIl2Cpp());
                         yield return new WaitForSeconds(Globals.WaitForSeconds);
                     }
                 }
@@ -244,134 +315,184 @@ namespace TaskAutomation.MonoBehaviours
                 {
                     if (Globals.Debug)
                         LogHelper.LogInfo($"Start quests");
-                    List<string> questsReadyToStart = this.getIdsReadyToStart();
-                    foreach (string id in questsReadyToStart)
+                    foreach (string id in this.getIdsReadyToStart())
                     {
-                        if (this.cancellationToken?.IsCancellationRequested == true)
+                        if (this.cancellationRequested)
                             yield break;
+                        Il2CppSystem.Threading.Tasks.Task<OperationResult<QuestAcceptResult>>? accept = null;
+                        string name = string.Empty;
                         try
                         {
                             Quest? questToStart = this.getQuestById(id);
                             if (questToStart == null)
                                 continue;
                             if (Globals.AutoAcceptScavQuests == false
-                                && this.abstractQuestController.IsQuestForCurrentProfile(questToStart) == false)
+                                && this.questController.IsQuestForCurrentProfile(questToStart) == false)
                                 continue;
+                            name = questToStart.Template.Name;
                             if (Globals.Debug)
-                                LogHelper.LogInfo($"AvailableForStart {questToStart.Template.Name}, json={Json.Serialize<QuestTemplate>(questToStart.Template)}");
-                            this.abstractQuestController.AcceptQuest(questToStart, true);
-                            LogHelper.LogInfoWithNotification($"Accepted: {questToStart.Template.Name}");
+                                LogHelper.LogInfo($"AvailableForStart {describe(questToStart)}");
+                            // Same two steps as the game's own "accept" button: plan, then run the transaction.
+                            accept = this.questController.AcceptQuest(questToStart, simulate: true);
                         }
                         catch (Exception exception)
                         {
                             LogHelper.LogExceptionToConsole(exception);
                         }
+                        if (accept == null)
+                            continue;
+                        while (accept.IsCompleted == false)
+                            yield return null;
+                        TransactionTask? commit = null;
+                        try
+                        {
+                            if (accept.IsFaulted || accept.IsCanceled)
+                                LogHelper.LogErrorToConsole($"Failed to accept {name}: {accept.Exception?.ToString()}");
+                            else if (accept.Result.Failed)
+                                LogHelper.LogErrorToConsole($"Failed to accept {name}: {accept.Result.Error?.ToString()}");
+                            else
+                                commit = this.questController.InventoryController.TryRunNetworkTransaction(accept.Result);
+                        }
+                        catch (Exception exception)
+                        {
+                            LogHelper.LogExceptionToConsole(exception);
+                        }
+                        if (commit != null)
+                            yield return this.StartCoroutine(this.waitFor(commit, $"Accepted: {name}").WrapToIl2Cpp());
                         yield return new WaitForSeconds(Globals.WaitForSeconds);
                     }
                 }
-                if (this.cancellationToken?.IsCancellationRequested == true)
+                if (this.cancellationRequested)
                     yield break;
                 //FailedQuests
                 if (Globals.Debug)
                     LogHelper.LogInfo($"Check for failed quest.");
-                allQuests = this.abstractQuestController.Quests;
-                Quest failedQuest = allQuests.FirstOrDefault(this.isMarkedAsFailed);
-                if (failedQuest != null)
+                Task? fail = null;
+                try
                 {
-                    try
+                    Quest? failedQuest = this.getQuests().FirstOrDefault(quest => this.isMarkedAsFailed(quest)
+                        && isHelperQuest(quest) == false
+                        && this.questController.IsQuestForCurrentProfile(quest));
+                    if (failedQuest != null)
                     {
-                        if (this.abstractQuestController.IsQuestForCurrentProfile(failedQuest) == false)
-                            continue;
                         if (Globals.Debug)
                             LogHelper.LogInfo($"FailConditional {failedQuest.Template.Name}");
-                        this.abstractQuestController.FailConditional(failedQuest);
+                        fail = this.questController.FailConditionalAsync(failedQuest);
                     }
-                    catch (Exception exception)
-                    {
-                        LogHelper.LogExceptionToConsole(exception);
-                    }
+                }
+                catch (Exception exception)
+                {
+                    LogHelper.LogExceptionToConsole(exception);
+                }
+                if (fail != null)
+                {
+                    while (fail.IsCompleted == false)
+                        yield return null;
+                    if (fail.IsFaulted)
+                        LogHelper.LogErrorToConsole($"Failed to fail a quest: {fail.Exception?.ToString()}");
                     yield return new WaitForSeconds(Globals.WaitForSeconds);
                 }
             }
         }
 
+        [HideFromIl2Cpp]
+        private static string describe(Quest quest)
+        {
+            QuestTemplate template = quest.Template;
+            string conditions = string.Join(",", getTemplateConditions(quest, EQuestStatus.AvailableForFinish)
+                .Select(condition => condition.GetIl2CppType().Name));
+            return $"{template.Name} (id={quest.Id}, trader={template.TraderId}, type={template.QuestType}, "
+                + $"dialog={template.DialogId.HasValue}, mainQuest={template.IsMainQuest}, finish=[{conditions}])";
+        }
+
+        [HideFromIl2Cpp]
         private List<string> getIdsReadyToComplete()
         {
-            if (this.abstractQuestController == null)
-                return [];
-            QuestBook quests = this.abstractQuestController.Quests;
-            IEnumerable<Quest> questsReadyToFinish = quests.Where(quest => this.isReadyToFinish(quest, quests));
-            return questsReadyToFinish.Select(quest => quest.Id).ToList();
+            try
+            {
+                List<Quest> quests = this.getQuests();
+                return quests.Where(quest => isHelperQuest(quest) == false && this.isReadyToFinish(quest, quests))
+                    .Select(quest => quest.Id)
+                    .ToList();
+            }
+            catch (Exception exception)
+            {
+                LogHelper.LogExceptionToConsole(exception);
+                return new List<string>();
+            }
         }
 
-        private List<string> getIdsReadyToRestart()
-        {
-            if (this.abstractQuestController == null)
-                return [];
-            QuestBook quests = this.abstractQuestController.Quests;
-            IEnumerable<Quest> questsReadyToFinish = quests.Where(this.isMarkedAsFailRestartable);
-            return questsReadyToFinish.Select(quest => quest.Id).ToList();
-        }
-
+        [HideFromIl2Cpp]
         private List<string> getIdsReadyToStart()
         {
-            if (this.abstractQuestController == null)
-                return [];
-            QuestBook quests = this.abstractQuestController.Quests;
-            HashSet<string> storyQuestIds = Globals.SkipDialogueQuests ? getStoryQuestIds(quests) : [];
-            IEnumerable<Quest> questsReadyToStart = quests.Where(quest => this.isReadyToStart(quest)
-                && storyQuestIds.Contains(quest.Id) == false);
-            return questsReadyToStart.Select(quest => quest.Id).ToList();
+            try
+            {
+                List<Quest> quests = this.getQuests();
+                HashSet<string> storyQuestIds = Globals.SkipDialogueQuests ? getStoryQuestIds(quests) : [];
+                return quests.Where(quest => isHelperQuest(quest) == false
+                        && this.isReadyToStart(quest)
+                        && storyQuestIds.Contains(quest.Id) == false)
+                    .Select(quest => quest.Id)
+                    .ToList();
+            }
+            catch (Exception exception)
+            {
+                LogHelper.LogExceptionToConsole(exception);
+                return new List<string>();
+            }
         }
 
+        [HideFromIl2Cpp]
         private int getItemCount(string templateId)
         {
-            if (this.abstractQuestController == null)
+            if (this.questController == null)
                 return 0;
             int count = 0;
-            IEnumerable<Item> items = this.abstractQuestController.Profile.Inventory.GetAllItemByTemplate(templateId);
+            Inventory inventory = this.questController.Profile.Inventory;
+            IEnumerable<Item> items = inventory.GetAllItemByTemplate(templateId).ToManagedList()
+                .Where(item => this.isUsableForHandover(inventory, item));
             foreach (Item item in items)
                 count += item.StackObjectsCount;
             return count;
         }
 
+        [HideFromIl2Cpp]
         private Item[] getItemsAllowedToHandover(double take, Item[] result)
         {
             return result.Where(item => this.isAllowToHandover(item, take)).Take((int)take).ToArray();
         }
 
+        [HideFromIl2Cpp]
         private Quest? getQuestById(string id)
         {
-            if (this.abstractQuestController == null)
-                return null;
-            QuestBook quests = this.abstractQuestController.Quests;
-            return quests.FirstOrDefault(quest => quest.Id == id);
+            return this.getQuests().FirstOrDefault(quest => quest.Id == id);
         }
 
         /// <summary>
         /// Handle quest for automation
         /// </summary>
-        /// <returns>True if the sequence should run again.</returns>
-        private bool handleQuest(QuestController abstractQuestController, Quest quest)
+        /// <returns>The running handover transaction, or null if nothing was handed over.</returns>
+        [HideFromIl2Cpp]
+        private TransactionTask? handleQuest(QuestController questController, Quest quest)
         {
             if (quest.QuestStatus != EQuestStatus.Started)
-                return false;
-            if (this.isHandoverQuestItemsWindowOpen())
-                return false;
+                return null;
+            if (this.windowHandoverPending || this.isHandoverQuestItemsWindowOpen())
+                return null;
             if (this.lastConditionHandoverItemIsDeclined())
-                this.declinedHandoverItemConditions.Add(this.lastConditionHandoverItemId);
-            foreach (Condition condition in quest.NecessaryConditions)
+                this.declinedHandoverItemConditions.Add(this.lastConditionHandoverItemId!);
+            foreach (Condition condition in quest.NecessaryConditions.ToManagedList())
             {
-                if (this.cancellationToken?.IsCancellationRequested == true)
-                    return false;
+                if (this.cancellationRequested)
+                    return null;
                 if (Globals.Debug)
-                    LogHelper.LogInfo($" - {condition.GetType()} {condition.FormattedDescription} IsNecessary:{condition.IsNecessary} Done:{quest.IsConditionDone(condition)}");
+                    LogHelper.LogInfo($" - {condition.GetIl2CppType().Name} {condition.FormattedDescription} IsNecessary:{condition.IsNecessary} Done:{quest.IsConditionDone(condition)}");
                 if (quest.IsConditionDone(condition))
                     continue;
 
-                if (condition is ConditionHandoverItem conditionHandoverItem)
+                if (condition.TryCast<ConditionHandoverItem>() is { } conditionHandoverItem)
                 {
-                    bool isRecentlyDeclined = this.declinedHandoverItemConditions.Contains(conditionHandoverItem.id);
+                    bool isRecentlyDeclined = this.declinedHandoverItemConditions.Contains(conditionHandoverItem.id.ToString());
                     if (isRecentlyDeclined)
                     {
                         if (Globals.Debug)
@@ -380,22 +501,26 @@ namespace TaskAutomation.MonoBehaviours
                     }
                     if (Globals.SkipFindAndObtain && conditionHandoverItem.onlyFoundInRaid == false)
                     {
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                     }
                     else if (Globals.SkipFindInRaid && conditionHandoverItem.onlyFoundInRaid)
                     {
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                     }
                     else if ((Globals.AutoHandoverFindInRaid && conditionHandoverItem.onlyFoundInRaid == true)
                           || (Globals.AutoHandoverObtain && conditionHandoverItem.onlyFoundInRaid == false))
                     {
-                        ConditionProgressChecker conditionProgressChecker = quest.ProgressCheckers[condition];
+                        if (quest.ProgressCheckers.TryGetValue(condition, out ConditionProgressChecker conditionProgressChecker) == false)
+                            continue;
                         double handoverValue = 0;
                         double currentValue = conditionProgressChecker.CurrentValue;
                         double expectedValue = condition.value;
                         if (currentValue < expectedValue)
                             handoverValue = expectedValue - currentValue;
-                        Item[]? result = ConditionalController<Quest>.GetItemsForCondition(abstractQuestController.Profile.Inventory, conditionHandoverItem);
+                        Inventory inventory = questController.Profile.Inventory;
+                        // The same candidates the game offers in its own handover button.
+                        Item[]? result = questController.GetItemsForCondition(conditionHandoverItem)
+                            ?.Where(item => this.isUsableForHandover(inventory, item)).ToArray();
                         if (result == null || result.Length == 0)
                             continue;
                         if (this.isBlockedCurrency(result.FirstOrDefault(), (int)handoverValue))
@@ -408,111 +533,118 @@ namespace TaskAutomation.MonoBehaviours
                         if (this.shouldShowHandoverQuestItemsWindow(quest, conditionHandoverItem, result) == false)
                         {
                             result = this.getItemsAllowedToHandover(take: handoverValue, result);
-                            return this.handoverItems(abstractQuestController, handoverValue, result, quest, conditionHandoverItem);
+                            return this.handoverItems(questController, result, quest, conditionHandoverItem);
                         }
                         result = this.getItemsAllowedToHandover(take: 100, result);
-                        this.showHandoverQuestItemsWindow(abstractQuestController, quest, conditionHandoverItem, result, currentValue, handoverValue);
-                        return true;
+                        this.showHandoverQuestItemsWindow(questController, quest, conditionHandoverItem, result, currentValue);
+                        return null;
                     }
                 }
-                else if (condition is ConditionWeaponAssembly conditionWeaponAssembly)
+                else if (condition.TryCast<ConditionWeaponAssembly>() is { } conditionWeaponAssembly)
                 {
                     if (Globals.SkipWeaponAssembly)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                     else if (Globals.BlockTurnInWeapons == false)
                     {
-                        IEnumerable<Item> playerItems = abstractQuestController.Profile.Inventory.GetPlayerItems(EPlayerItems.NonQuestItemsExceptHideoutStashes);
-                        Item[] weapons = Inventory.GetWeaponAssembly(playerItems, conditionWeaponAssembly).ToArray();
-                        if (weapons == null || weapons.Length == 0)
+                        Inventory inventory = questController.Profile.Inventory;
+                        var playerItems = inventory.GetPlayerItems(EPlayerItems.NonQuestItemsExceptHideoutStashes);
+                        Item[] weapons = Inventory.GetWeaponAssembly(playerItems, conditionWeaponAssembly).ToManagedList()
+                            .Where(item => this.isUsableForHandover(inventory, item)).ToArray();
+                        if (weapons.Length == 0)
                             continue;
-                        abstractQuestController.HandoverItem(quest, conditionWeaponAssembly, weapons, runNetworkTransaction: true);
-                        LogHelper.LogInfoWithNotification($"HandoverItem(s): {quest.Template.Name}");
+                        return this.handoverItems(questController, weapons, quest, conditionWeaponAssembly);
                     }
                 }
-                else if (condition is ConditionFindItem conditionFindItem)
+                else if (condition.TryCast<ConditionFindItem>() is { } conditionFindItem)
                 {
                     if (Globals.SkipFindAndObtain && conditionFindItem.onlyFoundInRaid == false)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                     if (Globals.SkipFindInRaid && conditionFindItem.onlyFoundInRaid)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                 }
-                else if (condition is ConditionCounterCreator conditionCounterCreator)
+                else if (condition.TryCast<ConditionCounterCreator>() is { } conditionCounterCreator)
                 {
                     if (Globals.SkipElimination && conditionCounterCreator.type == QuestTemplate.EQuestType.Elimination)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                     else if (Globals.SkipVisitPlace && conditionCounterCreator.type == QuestTemplate.EQuestType.Exploration)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                     else if (Globals.SkipVisitPlace && conditionCounterCreator.type == QuestTemplate.EQuestType.Discover)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                     else if (Globals.SkipSkill && conditionCounterCreator.type == QuestTemplate.EQuestType.Experience)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                     else if (Globals.SkipSurviveAndExtract && conditionCounterCreator.type == QuestTemplate.EQuestType.Completion)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                     else if (Globals.Debug)
                         LogHelper.LogInfo($"ConditionCounterCreator: {conditionCounterCreator.type} not handled.");
                 }
-                else if (condition is ConditionVisitPlace conditionVisitPlace)
+                else if (condition.TryCast<ConditionVisitPlace>() != null)
                 {
                     if (Globals.SkipVisitPlace)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                 }
-                else if (condition is ConditionLeaveItemAtLocation conditionLeaveItemAtLocation)
+                else if (condition.TryCast<ConditionLeaveItemAtLocation>() != null)
                 {
                     if (Globals.SkipLeaveItemAtLocation)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                 }
-                else if (condition is ConditionTraderLoyalty conditionTraderLoyalty)
+                else if (condition.TryCast<ConditionTraderLoyalty>() != null)
                 {
                     if (Globals.SkipTraderLoyalty)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                 }
-                else if (condition is ConditionPlaceBeacon conditionPlaceBeacon)
+                else if (condition.TryCast<ConditionPlaceBeacon>() != null)
                 {
                     if (Globals.SkipPlaceBeacon)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                 }
-                else if (condition is ConditionSkill conditionSkill)
+                else if (condition.TryCast<ConditionSkill>() != null)
                 {
                     if (Globals.SkipSkill)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                 }
-                else if (condition is ConditionSellItemToTrader conditionSellItemToTrader)
+                else if (condition.TryCast<ConditionSellItemToTrader>() != null)
                 {
                     if (Globals.SkipSellItemToTrader)
-                        this.completeCondition(abstractQuestController, quest, condition);
+                        this.completeCondition(questController, quest, condition);
                 }
                 else if (Globals.Debug)
-                    LogHelper.LogInfo($"ConditionType: {condition.GetType()} not handled.");
+                    LogHelper.LogInfo($"ConditionType: {condition.GetIl2CppType().Name} not handled.");
             }
-            return false;
+            return null;
         }
 
-        private bool handoverItems(QuestController abstractQuestController, double handoverValue, Item[] items, Quest quest, ConditionHandoverItem conditionHandoverItem)
+        [HideFromIl2Cpp]
+        private TransactionTask? handoverItems(QuestController questController, Item[] items, Quest quest, ConditionItem condition)
         {
             if (items.Length == 0)
-                return false;
-            abstractQuestController.HandoverItem(quest, conditionHandoverItem, items, runNetworkTransaction: true);
-            LogHelper.LogInfoWithNotification($"HandoverItem(s): {quest.Template.Name}");
-            return true;
+                return null;
+            // Same steps as the game's own handover button: plan, then run the transaction.
+            var handoverItems = condition.ConvertToHandoverItems(quest, new Il2CppReferenceArray<Item>(items));
+            var plan = questController.HandoverItem(quest, condition, handoverItems, simulate: true);
+            if (plan.Failed)
+            {
+                LogHelper.LogErrorToConsole($"Failed to hand over items for {quest.Template.Name}: {plan.Error?.ToString()}");
+                return null;
+            }
+            return questController.InventoryController.TryRunNetworkTransaction(plan);
         }
 
+        [HideFromIl2Cpp]
         private void investigate()
         {
             TimeSpan? dtm = DateTime.Now - this.lastRun;
             LogHelper.LogInfoWithNotification($"TA: Last run: {dtm?.Seconds ?? -1} seconds ago.");
-            if (hasRaidLoaded())
-            {
-                EGameType? gameType = Singleton<AbstractGame>.Instance?.GameType;
-                LogHelper.LogErrorWithNotification($"TA: Appears to have raid loaded of type: {gameType}");
-            }
-            if (this.abstractQuestController == null)
-                LogHelper.LogErrorWithNotification("TA: No abstractQuestController");
-            if (this.cancellationToken?.IsCancellationRequested == true)
+            if (HasRaidLoaded())
+                LogHelper.LogErrorWithNotification($"TA: Appears to have a raid loaded.");
+            if (this.questController == null)
+                LogHelper.LogErrorWithNotification("TA: No questController");
+            if (this.cancellationRequested)
                 LogHelper.LogErrorWithNotification("TA: CancellationRequested");
 
-            LogHelper.LogInfoWithNotification($"TA: QuestController: {this.abstractQuestController?.Quests.Count ?? 0} quests.");
+            LogHelper.LogInfoWithNotification($"TA: QuestController: {this.getQuests().Count} quests.");
         }
 
+        [HideFromIl2Cpp]
         private bool isAllowToHandover(Item item, double handoverValue)
         {
             return this.isInEquipmentSlot(item) == false
@@ -523,14 +655,15 @@ namespace TaskAutomation.MonoBehaviours
                 && this.isFilledWithPlates(item) == false;
         }
 
+        [HideFromIl2Cpp]
         private bool isBlockedCurrency(Item item, int handoverValue)
         {
-            if (item is not Money moneyItemClass)
+            if (item.TryCast<Money>() == null)
                 return false;
             else if (Globals.BlockTurnInCurrency)
                 return true;
-            int itemCount = this.getItemCount(item.TemplateId);
-            if (item.TemplateId == GPCOINTEMPLATEID)
+            int itemCount = this.getItemCount(item.StringTemplateId);
+            if (item.StringTemplateId == GPCOINTEMPLATEID)
                 handoverValue = (int)(handoverValue * Globals.ThresholdGPCoinHandover);
             handoverValue = (int)(handoverValue * Globals.ThresholdCurrencyHandover);
             if (Globals.Debug)
@@ -538,22 +671,24 @@ namespace TaskAutomation.MonoBehaviours
             return itemCount < handoverValue;
         }
 
+        [HideFromIl2Cpp]
         private bool isBlockedWeapon(Item item)
         {
             if (Globals.BlockTurnInWeapons == false)
                 return false;
-            else if (item is Weapon)
+            else if (item.TryCast<Weapon>() != null)
                 return true;
             return false;
         }
 
+        [HideFromIl2Cpp]
         private bool isEquipmentSlot(ItemAddress itemAddress)
         {
-            if (itemAddress == null)
+            if (itemAddress?.Container == null)
                 return false;
             if (Globals.Debug)
-                LogHelper.LogInfo($"ItemAddress {itemAddress.Container.ID} {itemAddress.GetType()}");
-            string containerId = itemAddress.Container.ID.ToLower();
+                LogHelper.LogInfo($"ItemAddress {itemAddress.Container.ID} {itemAddress.GetIl2CppType().Name}");
+            string? containerId = itemAddress.Container.ID?.ToLower();
             if (containerId == null)
                 return false;
             else if (containerId == "firstprimaryweapon"
@@ -579,47 +714,51 @@ namespace TaskAutomation.MonoBehaviours
             return false;
         }
 
+        [HideFromIl2Cpp]
         private bool isFilledCompoundItem(CompoundItem compoundItem)
         {
-            return compoundItem.Containers.Any(c => c.Items.Any());
+            return compoundItem.Containers.ToManagedList()
+                .Any(container => container.Items.ToManagedList().Count > 0);
         }
 
+        [HideFromIl2Cpp]
         private bool isFilledCompoundItem(Item item)
         {
             if (Globals.Debug)
-                LogHelper.LogInfo($"itemtype: {item.GetType()}");
-            if (item.IsContainer
-             && item is CompoundItem container
-             && this.isFilledCompoundItem(container))
-                return true;
-            return false;
+                LogHelper.LogInfo($"itemtype: {item.GetIl2CppType().Name}");
+            return item.IsContainer
+                && item.TryCast<CompoundItem>() is { } container
+                && this.isFilledCompoundItem(container);
         }
 
+        [HideFromIl2Cpp]
         private bool isFilledWithPlates(Item item)
         {
-            if (item.Components.Any(this.isFilledWithPlates))
-                return true;
+            foreach (IItemComponent component in item.Components.ToManagedList())
+            {
+                if (((Il2CppObjectBase)component).TryCast<ArmorHolderComponent>() is { } armorHolderComponent
+                    && this.isFilledWithPlates(armorHolderComponent))
+                    return true;
+            }
             return false;
         }
 
-        private bool isFilledWithPlates(IItemComponent itemComponent)
+        [HideFromIl2Cpp]
+        private bool isFilledWithPlates(ArmorHolderComponent armorHolderComponent)
         {
-            if (itemComponent is not ArmorHolderComponent armorHolderComponent)
-                return false;
-            return armorHolderComponent.MoveAbleArmorSlots.Any(slot => slot.ContainedItem is ArmorPlate armorPlateItemClass && armorPlateItemClass.Armor.ArmorClass > Globals.BlockTurnInArmorPlateLevelHigherThan);
+            return armorHolderComponent.MoveAbleArmorSlots.ToManagedList().Any(slot =>
+                slot.ContainedItem?.TryCast<ArmorPlate>() is { } armorPlate
+                && armorPlate.Armor.ArmorClass > Globals.BlockTurnInArmorPlateLevelHigherThan);
         }
 
+        [HideFromIl2Cpp]
         private bool isHandoverQuestItemsWindowOpen()
         {
-            if (this.openFieldInfo == null)
-                return false;
-
-            HandoverQuestItemsWindow handoverItemsWindow = ItemUiContext.Instance.HandoverQuestItemsWindow;
-            if (handoverItemsWindow == null)
-                return false;
-            return (bool)this.openFieldInfo.GetValue(handoverItemsWindow);
+            HandoverQuestItemsWindow? handoverItemsWindow = ItemUiContext.Instance?.HandoverQuestItemsWindow;
+            return handoverItemsWindow != null && handoverItemsWindow.Open;
         }
 
+        [HideFromIl2Cpp]
         private bool isInEquipmentSlot(Item item)
         {
             if (this.isEquipmentSlot(item.CurrentAddress))
@@ -627,51 +766,89 @@ namespace TaskAutomation.MonoBehaviours
             return false;
         }
 
+        /// <summary>
+        /// The game collects handover candidates from the whole inventory (stash, equipment, quest items and sorting table).
+        /// With OnlyFromStash only items whose root container is the stash, sorting table or a quest item stash are used, so worn gear and
+        /// everything inside it (backpack, vest, pockets, secured container, weapons) is never handed over.
+        /// </summary>
+        [HideFromIl2Cpp]
+        private bool isUsableForHandover(Inventory inventory, Item item)
+        {
+            if (Globals.OnlyFromStash == false)
+                return true;
+            // Full parent chain (not GetRootItem, which stops at the first non-merging container like a case).
+            Item root = item.GetAllParentItemsAndSelf().ToManagedList().Last();
+            bool isStorage = isSameItem(root, inventory.Stash)
+                || isSameItem(root, inventory.SortingTable)
+                || isSameItem(root, inventory.QuestStashItems)
+                || isSameItem(root, inventory.QuestRaidItems);
+            if (Globals.Debug && isStorage == false)
+                LogHelper.LogInfo($"OnlyFromStash: skip {item.LocalizedName()} ({item.Id}), root {root?.GetIl2CppType().Name}");
+            return isStorage;
+        }
+
+        [HideFromIl2Cpp]
+        private static bool isSameItem(Item item, Item? other)
+        {
+            return other != null && item.Pointer == other.Pointer;
+        }
+
+        [HideFromIl2Cpp]
         private bool isMarkedAsFailed(Quest quest)
         {
             return quest.QuestStatus == EQuestStatus.MarkedAsFailed;
         }
 
+        [HideFromIl2Cpp]
         private bool isMarkedAsFailRestartable(Quest quest)
         {
             return Globals.AutoRestartFailedQuests
                 && quest.QuestStatus == EQuestStatus.FailRestartable;
         }
 
+        [HideFromIl2Cpp]
         private bool isNotFinished(Quest quest)
         {
             return quest.QuestStatus != EQuestStatus.Success;
         }
 
+        [HideFromIl2Cpp]
         private bool isPartOfWeaponOrArmor(Item item)
         {
             if (Globals.Debug)
                 LogHelper.LogInfo($"WeaponOrArmor: check {item.LocalizedName()} ");
-            if (item.CurrentAddress?.Container is Slot slot
-                && (slot.ParentItem is Weapon || slot.ParentItem is ArmoredEquipment))
+            IContainer? container = item.CurrentAddress?.Container;
+            if (container != null
+                && ((Il2CppObjectBase)container).TryCast<Slot>() is { } slot
+                && (slot.ParentItem.TryCast<Weapon>() != null || slot.ParentItem.TryCast<ArmoredEquipment>() != null))
             {
                 if (Globals.Debug)
-                    LogHelper.LogInfo($"WeaponOrArmor: {item.Id} SlotParentItemType: {slot.ParentItem.GetType()}");
+                    LogHelper.LogInfo($"WeaponOrArmor: {item.Id} SlotParentItemType: {slot.ParentItem.GetIl2CppType().Name}");
                 return true;
             }
             return false;
         }
 
-        private bool isQuestThatFailsOtherTasks(Quest quest, IEnumerable<Quest> quests)
+        [HideFromIl2Cpp]
+        private bool isQuestThatFailsOtherTasks(Quest quest, List<Quest> quests)
         {
             string questId = quest.Template.Id;
-            return quests?.Any(quest => isQuestThatFailsByQuest(quest, questId)) == true;
+            return quests.Any(other => isQuestThatFailsByQuest(other, questId));
         }
 
-        private bool isReadyToFinish(Quest quest, QuestBook allQuests)
+        [HideFromIl2Cpp]
+        private bool isReadyToFinish(Quest quest, List<Quest> allQuests)
         {
             string traderId = quest.Template.TraderId;
             return this.isUnlockedTrader(traderId)
                 && quest.QuestStatus == EQuestStatus.AvailableForFinish
+                // The game finishes "instant complete" quests on its own.
+                && QuestController.IsAwaitingInstantFinish(quest) == false
                 && (Globals.AutoHandleQuestsThatFailOther
                 || this.isQuestThatFailsOtherTasks(quest, allQuests) == false);
         }
 
+        [HideFromIl2Cpp]
         private bool isReadyToStart(Quest quest)
         {
             return (quest.QuestStatus == EQuestStatus.AvailableForStart
@@ -682,16 +859,18 @@ namespace TaskAutomation.MonoBehaviours
                 && this.isUnlockedTrader(quest.Template.TraderId);
         }
 
+        [HideFromIl2Cpp]
         private bool isStarted(Quest quest)
         {
             return quest.QuestStatus == EQuestStatus.Started;
         }
 
+        [HideFromIl2Cpp]
         private bool isUnlockedTrader(string traderId)
         {
-            if (this.abstractQuestController == null)
+            if (this.questController == null)
                 return false;
-            if (this.abstractQuestController.Profile.TryGetTraderInfo(traderId, out var traderInfo) == false)
+            if (this.questController.Profile.TryGetTraderInfo(traderId, out var traderInfo) == false)
                 return false;
             bool shouldBlockLightKeeper = Globals.AcceptLightKeeperOutOfRaid == false && traderId == TraderInfo.LIGHT_KEEPER_TRADER_ID;
             if (shouldBlockLightKeeper)
@@ -702,18 +881,23 @@ namespace TaskAutomation.MonoBehaviours
             return traderInfo.Unlocked;
         }
 
+        [HideFromIl2Cpp]
         private bool lastConditionHandoverItemIsDeclined()
         {
-            return this.windowContext != null && this.windowContext._result == false;
+            return this.windowContext != null
+                && this.lastConditionHandoverItemId != null
+                && this.windowContext._result == false;
         }
 
+        [HideFromIl2Cpp]
         private bool shouldAcceptDailyQuists(Quest quest)
         {
             if (Globals.AutoAcceptDailyQuests)
                 return true;
-            return quest.Template is not RepeatableQuestTemplate;
+            return quest.Template.TryCast<RepeatableQuestTemplate>() == null;
         }
 
+        [HideFromIl2Cpp]
         private bool shouldAcceptDialogueQuest(Quest quest)
         {
             if (Globals.SkipDialogueQuests == false)
@@ -721,12 +905,11 @@ namespace TaskAutomation.MonoBehaviours
             return quest.Template.DialogId.HasValue == false;
         }
 
+        [HideFromIl2Cpp]
         private bool shouldAcceptQuestThatCanFail(Quest quest)
         {
-            if (quest.Template.Conditions.ContainsKey(EQuestStatus.Fail) == false)
-                return true;
-            var failconditions = quest.Template.Conditions[EQuestStatus.Fail];
-            bool canFail = failconditions.List.Any(condition => condition is not ConditionQuest);
+            bool canFail = getTemplateConditions(quest, EQuestStatus.Fail)
+                .Any(condition => condition.TryCast<ConditionQuest>() == null);
             if (canFail == false)
                 return true;
             else if (Globals.AutoAcceptQuestsThatCanFail)
@@ -734,12 +917,14 @@ namespace TaskAutomation.MonoBehaviours
             return false;
         }
 
-        private bool shouldHandleQuest(Quest quest, IEnumerable<Quest> allQuests)
+        [HideFromIl2Cpp]
+        private bool shouldHandleQuest(Quest quest, List<Quest> allQuests)
         {
             return Globals.AutoHandleQuestsThatFailOther
                 || this.isQuestThatFailsOtherTasks(quest, allQuests) == false;
         }
 
+        [HideFromIl2Cpp]
         private bool shouldShowHandoverQuestItemsWindow(Quest quest, ConditionHandoverItem conditionHandoverItem, Item[] items)
         {
             if (Globals.UseHandoverQuestItemsWindow)
@@ -749,7 +934,7 @@ namespace TaskAutomation.MonoBehaviours
             string? checkTemplateId = null;
             foreach (Item item in items)
             {
-                string templateId = item.TemplateId;
+                string templateId = item.StringTemplateId;
                 if (checkTemplateId == null)
                     checkTemplateId = templateId;
                 else if (checkTemplateId != templateId)
@@ -758,7 +943,8 @@ namespace TaskAutomation.MonoBehaviours
             return false;
         }
 
-        private void showHandoverQuestItemsWindow(QuestController abstractQuestController, Quest quest, ConditionHandoverItem conditionHandoverItem, Item[] result, double currentValue, double handoverValue)
+        [HideFromIl2Cpp]
+        private void showHandoverQuestItemsWindow(QuestController questController, Quest quest, ConditionHandoverItem conditionHandoverItem, Item[] result, double currentValue)
         {
             string traderId = quest.Template.TraderId;
             Trader? trader = this.tradingSession?.GetTrader(traderId);
@@ -768,27 +954,56 @@ namespace TaskAutomation.MonoBehaviours
             if (traderController == null)
                 return;
             HandoverQuestItemsWindow handoverItemsWindow = ItemUiContext.Instance.HandoverQuestItemsWindow;
-            this.lastConditionHandoverItemId = conditionHandoverItem.id;
-            this.windowContext = handoverItemsWindow.Show(conditionHandoverItem, currentValue, result, abstractQuestController.Profile, traderController, (items) =>
+            string name = quest.Template.Name;
+            this.lastConditionHandoverItemId = conditionHandoverItem.id.ToString();
+            Action<Il2CppReferenceArray<Item>> accept = items =>
             {
-                this.handoverItems(abstractQuestController, handoverValue, items, quest, conditionHandoverItem);
-            }, canShowCloseButton: true);
+                try
+                {
+                    TransactionTask? handover = this.handoverItems(questController, items.ToArray(), quest, conditionHandoverItem);
+                    if (handover == null)
+                        return;
+                    this.windowHandoverPending = true;
+                    this.StartCoroutine(this.waitForWindowHandover(handover, $"HandoverItem(s): {name}").WrapToIl2Cpp());
+                }
+                catch (Exception exception)
+                {
+                    LogHelper.LogExceptionToConsole(exception);
+                }
+            };
+            this.windowContext = handoverItemsWindow.Show(
+                conditionHandoverItem,
+                currentValue,
+                new Il2CppReferenceArray<Item>(result),
+                questController.Profile,
+                traderController,
+                (Il2CppSystem.Action<Il2CppReferenceArray<Item>>)accept,
+                canShowCloseButton: true);
             string text = ((TMP_Text)handoverItemsWindow.Caption).text;
             text = text.Replace("to trader", $"to {trader.LocalizedName}");
-            text += $" for quests: {quest.Template.Name}";
+            text += $" for quests: {name}";
             ((TMP_Text)handoverItemsWindow.Caption).text = text;
         }
 
+        [HideFromIl2Cpp]
+        private IEnumerator waitForWindowHandover(TransactionTask transaction, string successMessage)
+        {
+            yield return this.StartCoroutine(this.waitFor(transaction, successMessage).WrapToIl2Cpp());
+            this.windowHandoverPending = false;
+        }
+
+        [HideFromIl2Cpp]
         private void startCoroutine()
         {
             if (this.runningCoroutine == null)
             {
-                this.runningCoroutine = this.StartCoroutine(this.coroutine());
+                this.runningCoroutine = this.StartCoroutine(this.coroutine().WrapToIl2Cpp());
                 if (Globals.Debug)
                     LogHelper.LogInfoWithNotification("Started coroutine");
             }
         }
 
+        [HideFromIl2Cpp]
         private void stopCoroutine()
         {
             if (this.runningCoroutine != null)

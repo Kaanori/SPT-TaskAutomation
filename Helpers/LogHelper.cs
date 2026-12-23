@@ -29,7 +29,7 @@ namespace TaskAutomation.Helpers
         internal static void LogErrorWithNotification(string error)
         {
             LogError(error);
-            NotificationManager.DisplayMessageNotification(error, EFT.Communications.ENotificationDurationType.Default, EFT.Communications.ENotificationIconType.Alert, Color.red);
+            NotificationManager.DisplayMessageNotification(error, EFT.Communications.ENotificationDurationType.Default, EFT.Communications.ENotificationIconType.Alert, (Color?)Color.red);
         }
 
         internal static void LogException(Exception exception)
@@ -41,7 +41,7 @@ namespace TaskAutomation.Helpers
         {
             LogException(exception);
 
-            ConsoleScreen.LogException(exception);
+            ConsoleScreen.LogError($"{exception.GetType().Name}: {exception.Message}");
         }
 
         internal static void LogInfo(string info)
@@ -78,7 +78,6 @@ namespace TaskAutomation.Helpers
 
         private static void ToConsole(string info, LogType logType)
         {
-            ConsoleScreen consoleScreen = MonoBehaviourSingleton<PreloaderUI>.Instance.Console;
             foreach (string line in info.Split(new string[] { Environment.NewLine }, StringSplitOptions.RemoveEmptyEntries))
             {
                 if (logType == LogType.Error)

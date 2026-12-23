@@ -1,24 +1,26 @@
 ﻿using BepInEx;
 using BepInEx.Configuration;
+using BepInEx.Unity.IL2CPP;
+using BepInEx.Unity.IL2CPP.Configuration;
 using System;
 using TaskAutomation.Helpers;
-using TaskAutomation.Patches.Application;
+using TaskAutomation.MonoBehaviours;
 using TaskAutomation.Patches.Screens;
 using UnityEngine;
 
 namespace TaskAutomation
 {
     [BepInPlugin("com.KnotScripts.TaskAutomation", "TaskAutomation", VERSION)]
-    public class Plugin : BaseUnityPlugin
+    [BepInDependency("com.sptushonka.core")]
+    public class Plugin : BasePlugin
     {
-        public const string VERSION = "1.4.2";
+        public const string VERSION = "2.0.0";
 
         private ConfigEntry<bool> acceptBTROutOfRaid;
         private ConfigEntry<bool> acceptLightKeeperOutOfRaid;
         private ConfigEntry<bool> autoAcceptDailyQuests;
         private ConfigEntry<bool> autoAcceptQuests;
         private ConfigEntry<bool> autoAcceptQuestsThatCanFail;
-        private ConfigEntry<bool> skipDialogueQuests;
         private ConfigEntry<bool> autoAcceptScavQuests;
         private ConfigEntry<bool> autoCompleteQuests;
         private ConfigEntry<bool> autoHandleQuestsThatFailOther;
@@ -29,7 +31,9 @@ namespace TaskAutomation
         private ConfigEntry<bool> blockTurnInCurrency;
         private ConfigEntry<bool> blockTurnInWeapons;
         private ConfigEntry<bool> debug;
+        private ConfigEntry<bool> onlyFromStash;
         private ConfigEntry<KeyboardShortcut> resetDeclinedHandoverItemConditionsKeys;
+        private ConfigEntry<bool> skipDialogueQuests;
         private ConfigEntry<bool> skipElimination;
         private ConfigEntry<bool> skipFindAndObtain;
         private ConfigEntry<bool> skipFindInRaid;
@@ -46,14 +50,17 @@ namespace TaskAutomation
         private ConfigEntry<bool> useHandoverQuestItemsWindow;
         private ConfigEntry<float> waitForSeconds;
 
-        private void Awake()
+        internal static UpdateMonoBehaviour Behaviour { get; private set; }
+
+        public override void Load()
         {
             try
             {
-                LogHelper.Logger = this.Logger;
+                LogHelper.Logger = this.Log;
 
-                this.enablePatches();
                 this.setConfigurables();
+                Behaviour = this.AddComponent<UpdateMonoBehaviour>();
+                this.enablePatches();
             }
             catch (Exception exception)
             {
@@ -63,7 +70,6 @@ namespace TaskAutomation
 
         private void enablePatches()
         {
-            new TarkovApplication_Init().Enable();
             new InventoryScreen_Show().Enable();
         }
 
@@ -119,7 +125,7 @@ namespace TaskAutomation
             this.autoAcceptQuestsThatCanFail = this.Config.Bind("Automation", "AutoAcceptQuestsThatCanFail", false, "Automatically accept quests that are that can fail.");
             this.autoAcceptQuestsThatCanFail.SettingChanged += this.global_SettingChanged;
 
-            this.skipDialogueQuests = this.Config.Bind("Automation", "SkipDialogueQuests", true, "Story quests are not auto-accepted: quests that are started in a trader dialogue (they have a dialogueId) and story chapters (quests whose only objectives are other quests, for example from VisitAPI) together with all quests of the chapter. Accepting them from the task list skips the dialogue or story trigger and can break the story.");
+            this.skipDialogueQuests = this.Config.Bind("Automation", "SkipDialogueQuests", true, "Story quests are not auto-accepted: quests that are started in a trader dialogue (they have a dialogueId), main story quests of the game, and story chapters (quests whose only objectives are other quests, for example from VisitAPI) together with all quests of the chapter. Accepting them from the task list skips the dialogue or story trigger and can break the story.");
             this.skipDialogueQuests.SettingChanged += this.global_SettingChanged;
 
             this.autoAcceptScavQuests = this.Config.Bind("Automation", "AutoAcceptScavQuests", false, "Automatically accept scav quests.");
@@ -139,6 +145,9 @@ namespace TaskAutomation
 
             this.thresholdGPCoinHandover = this.Config.Bind("Handover Items", "ThresholdGPCoinHandover", 0.0, "Threshold for the number of times you want to have the GP Coin amount before handing it in.");
             this.thresholdGPCoinHandover.SettingChanged += this.global_SettingChanged;
+
+            this.onlyFromStash = this.Config.Bind("Handover Items", "OnlyFromStash", true, "Only hand over items from your stash (and containers in it). Equipped gear and everything you carry is never used.");
+            this.onlyFromStash.SettingChanged += this.global_SettingChanged;
 
             this.useHandoverQuestItemsWindow = this.Config.Bind("Handover Items", "UseHandoverQuestItemsWindow", false, "Always show the HandoverQuestItemsWindow to handover items.");
             this.useHandoverQuestItemsWindow.SettingChanged += this.global_SettingChanged;
@@ -162,7 +171,7 @@ namespace TaskAutomation
             this.skipPlaceBeacon.SettingChanged += this.global_SettingChanged;
 
             this.skipWeaponAssembly = this.Config.Bind("Skipper", "SkipWeaponAssembly", false, "Skip weapon assembly quest conditions.");
-            this.skipFindAndObtain.SettingChanged += this.global_SettingChanged;
+            this.skipWeaponAssembly.SettingChanged += this.global_SettingChanged;
 
             this.skipTraderLoyalty = this.Config.Bind("Skipper", "SkipTraderLoyalty", false, "Skip trader loyalty quest conditions.");
             this.skipTraderLoyalty.SettingChanged += this.global_SettingChanged;
@@ -214,6 +223,7 @@ namespace TaskAutomation
             Globals.SkipTraderLoyalty = this.skipTraderLoyalty.Value;
             Globals.SkipVisitPlace = this.skipVisitPlace.Value;
             Globals.SkipWeaponAssembly = this.skipWeaponAssembly.Value;
+            Globals.OnlyFromStash = this.onlyFromStash.Value;
             Globals.UseHandoverQuestItemsWindow = this.useHandoverQuestItemsWindow.Value;
             Globals.ResetDeclinedHandoverItemConditionsKeys = this.resetDeclinedHandoverItemConditionsKeys.Value;
             Globals.WaitForSeconds = this.getWaitForSecondsValue();

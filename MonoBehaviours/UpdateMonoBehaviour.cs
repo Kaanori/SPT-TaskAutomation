@@ -197,6 +197,10 @@ namespace TaskAutomation.MonoBehaviours
                 return;
             progressChecker.SetCurrentValueGetter(
                 (Il2CppSystem.Func<ConditionProgressChecker, double>)(Func<ConditionProgressChecker, double>)(_ => value));
+            // Since EFT 1.x (SPT 5.0) the checker caches its current value and IsConditionDone reads that cache.
+            // Replacing the getter does not clear it, so conditions that are not driven by a task counter
+            // (leave item at location, place beacon, ...) stayed "not done". Test() re-reads the getter.
+            progressChecker.Test();
             connectorsManager.SetConditionCurrentValue(questController.Profile, quest, condition, value, true);
             if (Globals.Debug)
                 LogHelper.LogInfoWithNotification($"Skipped: {condition.FormattedDescription} for {quest.Template.Name}.");

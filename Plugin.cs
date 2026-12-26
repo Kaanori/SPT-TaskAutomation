@@ -14,7 +14,7 @@ namespace TaskAutomation
     [BepInDependency("com.sptushonka.core")]
     public class Plugin : BasePlugin
     {
-        public const string VERSION = "2.0.0";
+        public const string VERSION = "2.0.1";
 
         private ConfigEntry<bool> acceptBTROutOfRaid;
         private ConfigEntry<bool> acceptLightKeeperOutOfRaid;
